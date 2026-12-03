@@ -20,9 +20,11 @@ def db_path() -> Path:
 def connect(path: Path | None = None) -> sqlite3.Connection:
     p = path or db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), check_same_thread=False)
+    conn = sqlite3.connect(str(p), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # 并发写时等待锁释放而非立刻抛 database is locked
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 

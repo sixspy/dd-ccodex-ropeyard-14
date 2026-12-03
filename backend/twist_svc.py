@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
-from backend import audit_svc, locks_svc, yarn_svc
+from backend import audit_svc, locks_svc, schedule_svc, yarn_svc
 from backend.db import row_dict, rows_dict
 from backend.rules import (
     RuleError,
@@ -82,34 +82,82 @@ def open_run(
             raise RuleError(f"纱锭 {sid} 不属于本批")
         if float(sp["residual_m"]) <= 0:
             raise RuleError(f"纱锭 {sid} 已用尽")
+    # ropeyard-14 甲路：同机台班次时间重叠禁再开正式机次。
+    # 班次重叠校验与正式机次落表处于同一数据库事务，
+    # 由 per-machine 令牌串行化并发请求；任何失败整体回滚，正式机次区零新增。
+    machine_code = str(machine["machine_code"])
+    token = locks_svc.shift_machine_lock_key(machine_code)
+    acquired = False
     try:
-        conn.execute(
-            "INSERT INTO twist_runs(run_code,machine_id,lot_id,target_tpi,status,closed,closed_at,operator,note,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (
-                run_code.strip(),
-                machine_id,
-                lot_id,
-                float(target_tpi),
-                "运转中",
-                0,
-                "",
-                actor,
-                note or "",
-                _now(),
-            ),
-        )
-    except sqlite3.IntegrityError as e:
-        raise RuleError("机次号已存在") from e
-    run_id = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
-    for sid in spool_ids:
-        conn.execute(
-            "INSERT INTO twist_spool_links(run_id,spool_id,meters_fed) VALUES(?,?,0)",
-            (run_id, sid),
-        )
-    conn.execute("UPDATE machines SET status=? WHERE id=?", ("运转", machine_id))
-    audit_svc.write(conn, actor, "open_run", run_code, f"machine={machine_id} lot={lot_id}")
-    return get_run(conn, run_id)  # type: ignore[return-value]
+        locks_svc.acquire_exclusive(conn, token, actor, "班次窗内开正式机次")
+        acquired = True
+        guard = schedule_svc.machine_shift_guard(conn, machine_code, _now())
+        if guard["overlap"]:
+            # 重叠班次窗：首笔正式机次可落，已有时同事务硬拒第二笔，正式区零新增
+            span_start = min(w["starts_at"] for w in guard["windows"])
+            span_end = max(w["ends_at"] for w in guard["windows"])
+            existing = conn.execute(
+                "SELECT id FROM twist_runs WHERE machine_id=? "
+                "AND created_at>=? AND created_at<? LIMIT 1",
+                (machine_id, span_start, span_end),
+            ).fetchone()
+            if existing:
+                raise RuleError(
+                    "机台班次时间重叠，禁止再开正式机次: " + "/".join(guard["shift_codes"])
+                )
+        try:
+            cur = conn.execute(
+                "INSERT INTO twist_runs(run_code,machine_id,lot_id,target_tpi,status,closed,closed_at,operator,note,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_code.strip(),
+                    machine_id,
+                    lot_id,
+                    float(target_tpi),
+                    "运转中",
+                    0,
+                    "",
+                    actor,
+                    note or "",
+                    _now(),
+                ),
+            )
+        except sqlite3.IntegrityError as e:
+            raise RuleError("机次号已存在") from e
+        run_id = cur.lastrowid
+        for sid in spool_ids:
+            conn.execute(
+                "INSERT INTO twist_spool_links(run_id,spool_id,meters_fed) VALUES(?,?,0)",
+                (run_id, sid),
+            )
+        conn.execute("UPDATE machines SET status=? WHERE id=?", ("运转", machine_id))
+        audit_svc.write(conn, actor, "open_run", run_code, f"machine={machine_id} lot={lot_id}")
+    except sqlite3.OperationalError as e:
+        if conn.in_transaction:
+            conn.rollback()
+        # 并发争用下的库级锁：归一为业务拒绝，不得向客户端漏 500
+        raise RuleError(f"机台繁忙，请重试: {e}") from e
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        if acquired:
+            locks_svc.release(conn, token, actor)
+    # 直接用本事务写入的字段构造返回，避免并发下回查连接拿到 None
+    return {
+        "id": run_id,
+        "run_code": run_code.strip(),
+        "machine_id": machine_id,
+        "lot_id": lot_id,
+        "target_tpi": float(target_tpi),
+        "status": "运转中",
+        "closed": 0,
+        "closed_at": "",
+        "operator": actor,
+        "note": note or "",
+        "created_at": _now(),
+    }
 
 
 def add_reading(
@@ -211,8 +259,17 @@ def board(conn: sqlite3.Connection) -> dict[str, Any]:
     runs = list_runs(conn)
     open_n = sum(1 for r in runs if not int(r["closed"]))
     closed_n = sum(1 for r in runs if int(r["closed"]))
+    machines = list_machines(conn)
+    at = _now()
+    shift_guards = [
+        schedule_svc.machine_shift_guard(conn, str(m["machine_code"]), at) for m in machines
+    ]
+    blocked_codes = {g["machine_code"] for g in shift_guards if g["blocked"]}
+    for m in machines:
+        m["shift_blocked"] = m["machine_code"] in blocked_codes
     return {
-        "machines": list_machines(conn),
+        "machines": machines,
+        "shift_guards": shift_guards,
         "open_runs": open_n,
         "closed_runs": closed_n,
         "recent": runs[:12],

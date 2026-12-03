@@ -1,3 +1,5 @@
+﻿name: ropeyard-14
+
 services:
   ropeyard:
     build: .
@@ -7,3 +9,8 @@ services:
       - ./data:/data
     environment:
       ROPEYARD_DB: /data/ropeyard.db
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:12840/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12

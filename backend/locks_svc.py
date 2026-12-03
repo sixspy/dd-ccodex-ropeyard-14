@@ -26,6 +26,27 @@ def acquire(conn: sqlite3.Connection, lock_key: str, holder: str, reason: str) -
     return row_dict(conn.execute("SELECT * FROM yard_locks WHERE lock_key=?", (lock_key,)).fetchone())  # type: ignore[return-value]
 
 
+def acquire_exclusive(conn: sqlite3.Connection, lock_key: str, holder: str, reason: str) -> dict:
+    """非重入排他获取：令牌已被任何 holder（含本人）占用即拒，供并发争用串行化。"""
+    existing = conn.execute("SELECT 1 AS i FROM yard_locks WHERE lock_key=?", (lock_key,)).fetchone()
+    if existing:
+        row = row_dict(
+            conn.execute("SELECT * FROM yard_locks WHERE lock_key=?", (lock_key,)).fetchone()
+        )
+        raise RuleError(f"锁被占用: {lock_key} / {row['holder'] if row else '?'}")
+    try:
+        conn.execute(
+            "INSERT INTO yard_locks(lock_key,holder,reason,created_at) VALUES(?,?,?,?)",
+            (lock_key, holder, reason, _now()),
+        )
+    except sqlite3.IntegrityError as e:
+        row = row_dict(
+            conn.execute("SELECT * FROM yard_locks WHERE lock_key=?", (lock_key,)).fetchone()
+        )
+        raise RuleError(f"锁被占用: {lock_key} / {row['holder'] if row else '?'}") from e
+    return row_dict(conn.execute("SELECT * FROM yard_locks WHERE lock_key=?", (lock_key,)).fetchone())  # type: ignore[return-value]
+
+
 def release(conn: sqlite3.Connection, lock_key: str, holder: str) -> None:
     row = conn.execute("SELECT * FROM yard_locks WHERE lock_key=?", (lock_key,)).fetchone()
     if not row:
@@ -49,3 +70,8 @@ def reel_lock_key(reel_id: int) -> str:
 
 def lot_lock_key(lot_id: int) -> str:
     return f"yarn-lot:{lot_id}"
+
+
+def shift_machine_lock_key(machine_code: str) -> str:
+    """同机台班次窗内开正式机次的串行令牌（ropeyard-14）。"""
+    return f"shift-machine:{machine_code}"

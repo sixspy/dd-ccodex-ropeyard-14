@@ -59,6 +59,8 @@ const RopeApi = (() => {
     audit: () => req("/api/audit"),
     reference: () => req("/api/reference"),
     schedule: () => req("/api/schedule"),
+    scheduleCreate: (body) =>
+      req("/api/schedule/shifts", { method: "POST", body: JSON.stringify(body) }),
     tips: () => req("/api/catalog/tips"),
   };
 })();

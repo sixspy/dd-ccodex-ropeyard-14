@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,15 @@ FRONTEND = ROOT / "frontend"
 
 app = FastAPI(title="缆绳捻制台", version="1.0.0")
 _conn: sqlite3.Connection | None = None
+# 单 sqlite 连接被多工作线程共享，写请求须整体串行，
+# 否则两线程语句交错会导致回滚误抹他人已写行、外键悬空（ropeyard-14）。
+_write_lock = threading.RLock()
+
+
+@contextmanager
+def write_serialized():
+    with _write_lock:
+        yield
 
 
 def conn() -> sqlite3.Connection:
@@ -278,17 +289,22 @@ def api_open_run(
     x_token: str | None = Header(None),
 ):
     u = _user(authorization, x_token, write=True)
-    item = twist_svc.open_run(
-        conn(),
-        body.run_code,
-        body.machine_id,
-        body.lot_id,
-        body.target_tpi,
-        body.spool_ids,
-        u["username"],
-        body.note,
-    )
-    conn().commit()
+    with write_serialized():
+        try:
+            item = twist_svc.open_run(
+                conn(),
+                body.run_code,
+                body.machine_id,
+                body.lot_id,
+                body.target_tpi,
+                body.spool_ids,
+                u["username"],
+                body.note,
+            )
+        except Exception:
+            conn().rollback()
+            raise
+        conn().commit()
     return {"ok": True, "item": item}
 
 
@@ -593,6 +609,45 @@ def api_audit(
 def api_schedule(authorization: str | None = Header(None), x_token: str | None = Header(None)):
     _user(authorization, x_token)
     return {"ok": True, "data": schedule_svc.board(conn())}
+
+
+class ShiftBody(BaseModel):
+    shift_code: str
+    crew: str
+    machine_code: str
+    starts_at: str
+    ends_at: str
+
+
+@app.post("/api/schedule/shifts")
+def api_schedule_create(
+    body: ShiftBody,
+    authorization: str | None = Header(None),
+    x_token: str | None = Header(None),
+):
+    u = _user(authorization, x_token, write=True)
+    with write_serialized():
+        try:
+            item = schedule_svc.create_shift(
+                conn(),
+                body.shift_code,
+                body.crew,
+                body.machine_code,
+                body.starts_at,
+                body.ends_at,
+            )
+        except Exception:
+            conn().rollback()
+            raise
+        audit_svc.write(
+            conn(),
+            u["username"],
+            "create_shift",
+            body.shift_code,
+            f"machine={body.machine_code} {body.starts_at}~{body.ends_at}",
+        )
+        conn().commit()
+    return {"ok": True, "item": item}
 
 
 @app.get("/api/reconcile/{run_id}")
